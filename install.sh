@@ -1103,18 +1103,69 @@ choose_release() {
   fi
 }
 
+# The official installer pins the Northstar build the mod runs on. The pin sits in its own source
+# at the commit the manifest names: src/titanfall.rs since v2.1.0 (Rust), and
+# src/Installer/Installers/Titanfall2Installer.cs before that (C#). Print version, url and sha256.
+northstar_from_source() {
+  python3 -c '
+import re, sys
+text = sys.stdin.read()
+def pin(*names):
+    for name in names:
+        hit = re.search(r"\b%s\b[^\"\n]*=\s*\"([^\"]+)\"" % name, text)
+        if hit:
+            return hit.group(1)
+    return ""
+found = [pin("NORTHSTAR_VERSION", "NorthstarVersion"),
+         pin("NORTHSTAR_URL", "NorthstarUrl"),
+         pin("NORTHSTAR_SHA256", "NorthstarSha256")]
+if not all(found):
+    sys.exit(1)
+print("\t".join(found))
+'
+}
+
+# northstar_in <source file>...: read the pin into NS_VERSION, NS_URL and NS_SHA from the first
+# file that has all three
+northstar_in() {
+  local path src pin
+  for path in "$@"; do
+    src=$(curl -fsSL "$REPO_RAW/$COMMIT/$path" 2>/dev/null) || continue
+    pin=$(printf '%s\n' "$src" | northstar_from_source) || continue
+    IFS=$'\t' read -r NS_VERSION NS_URL NS_SHA <<<"$pin"
+    return 0
+  done
+  return 1
+}
+
+# The pin moved once already, so if neither file above has it, look through the commit's own
+# Titanfall sources for it
+northstar_pin() {
+  northstar_in src/titanfall.rs src/Installer/Installers/Titanfall2Installer.cs && return 0
+  local -a sources=()
+  mapfile -t sources < <(curl -fsSL "https://api.github.com/repos/CircuitLord/CircuitLordVRModInstaller/git/trees/$COMMIT?recursive=1" 2>/dev/null \
+    | python3 -c '
+import json, re, sys
+try:
+    tree = json.load(sys.stdin)["tree"]
+except Exception:
+    sys.exit()
+paths = [e.get("path", "") for e in tree if e.get("type") == "blob"
+         and re.search(r"(?i)titanfall", e.get("path", "")) and e["path"].endswith((".cs", ".rs"))]
+if paths:
+    print("\n".join(paths[:5]))
+')
+  [ "${#sources[@]}" -gt 0 ] && northstar_in "${sources[@]}"
+}
+
 install_mod() {
   echo
   echo "Titanfall 2 VR mod:"
-  local source ns_version ns_url ns_sha
 
   # Northstar is pinned in the official installer's source, read it from the same release
-  source=$(curl -fsSL "$REPO_RAW/$COMMIT/src/Installer/Installers/Titanfall2Installer.cs") \
-    || die "couldn't read the official installer's Northstar pin"
-  ns_version=$(sed -n 's/.*NorthstarVersion = "\([^"]*\)".*/\1/p' <<<"$source")
-  ns_url=$(sed -n 's/.*NorthstarUrl = "\([^"]*\)".*/\1/p' <<<"$source")
-  ns_sha=$(sed -n 's/.*NorthstarSha256 = "\([^"]*\)".*/\1/p' <<<"$source")
-  [ -n "$ns_version" ] && [ -n "$ns_url" ] && [ -n "$ns_sha" ] || die "couldn't find the Northstar pin in Titanfall2Installer.cs"
+  northstar_pin \
+    || die "couldn't read the official installer's Northstar pin from commit $COMMIT. Try ./install.sh again later; if it keeps failing, report it at https://github.com/a-Digi-a/tf2vr-linux/issues"
+  local ns_version=$NS_VERSION ns_url=$NS_URL ns_sha=$NS_SHA
 
   local wanted="mod=$MOD_VERSION${MOD_CHANNEL:+ $MOD_CHANNEL} northstar=$ns_version"
   if [ "$FORCE" = 0 ] && [ "$(cat "$STATE/version" 2>/dev/null)" = "$wanted" ] && core_files_present; then
@@ -1158,7 +1209,7 @@ if bad:
 PY
   ok "game assets built and verified"
 
-  # Same layout as Titanfall2Installer.Install(); the vanilla Titanfall2.exe is never touched
+  # Same layout as the official installer; the vanilla Titanfall2.exe is never touched
   : > "$WORK/files.txt"
   place "$WORK/ns/NorthstarLauncher.exe" Titanfall2VRLauncher.exe
   place_tree "$WORK/ns/R2Northstar" TF2VR
